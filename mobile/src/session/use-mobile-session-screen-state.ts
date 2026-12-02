@@ -1,4 +1,5 @@
 import { DEFAULT_TERMINAL_FONT_STYLE } from '../terminal/preferences/terminal-font-style'
+import type { ToastContent } from '../components/feedback/toast-content'
 import { useState, useRef, useMemo } from 'react'
 import { useTerminalSplitLayout } from '../terminal/session/pane-layout/use-terminal-split-layout'
 import { createLiveInputCapture } from '../terminal/session/input-controls/live-input-capture'
@@ -13,6 +14,7 @@ import {
 import type { CustomKey } from '../terminal/key-input/terminal-custom-keys'
 import type { AppliedSnapshotMarker } from './tabs/session-tab-snapshot-gate'
 import type { ClosingTerminalTab } from './tabs/closing-terminal-tab-handles'
+import type { TerminalRowHandles } from '../terminal/session/pane-layout/mobile-terminal-pane-layout'
 import { useWorktreeSessionTabsLoaded } from '../terminal/session/creation/use-initial-session-terminal-autocreate'
 import { createMobileSessionCreateWarningState } from './tabs/mobile-session-create-warning-state'
 import type { DiffComment } from '../../../src/shared/file-review/diff-comment-types'
@@ -40,6 +42,7 @@ export function useMobileSessionScreenState(scope: MobileSessionFoundationModel)
   const appliedSessionTabsRevisionRef = useRef(0)
   const closedTabTombstonesRef = useRef<Map<string, number>>(new Map())
   const closingTerminalTabsRef = useRef(new Set<ClosingTerminalTab>())
+  const terminalRowHandlesRef = useRef<TerminalRowHandles>(new Map())
   const [terminalsLoaded, setTerminalsLoaded] = useWorktreeSessionTabsLoaded(worktreeId)
   const [terminalTextScale, setTerminalTextScale] = useState(1)
   const [terminalFontStyle, setTerminalFontStyle] = useState(DEFAULT_TERMINAL_FONT_STYLE)
@@ -71,7 +74,6 @@ export function useMobileSessionScreenState(scope: MobileSessionFoundationModel)
   )
   const [showCreateTabDrawer, setShowCreateTabDrawer] = useState(false)
   const [showQuickCommands, setShowQuickCommands] = useState(false)
-  const [showCreateBrowserModal, setShowCreateBrowserModal] = useState(false)
   const [showHeaderMoreActions, setShowHeaderMoreActions] = useState(false)
   const [showTerminalLayout, setShowTerminalLayout] = useState(false)
   const [textSizeSheet, setTextSizeSheet] = useState<MobileSessionTextSizeSheetKind | null>(null)
@@ -104,7 +106,7 @@ export function useMobileSessionScreenState(scope: MobileSessionFoundationModel)
   // Only known hold/toggle modes bind mic handlers; preserve unknown/absent host values as inert until setup resolves.
   const [dictationMode, setDictationMode] = useState<string | undefined>('toggle')
   const [dictationEnabled, setDictationEnabled] = useState(true)
-  const [toastMessage, setToastMessage] = useState<string | null>(null)
+  const [toast, setToast] = useState<ToastContent | null>(null)
   const toastOpacityRef = useRef<MobileAnimatedValue>(new Animated.Value(0))
   const toastHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const toastSeqRef = useRef(0)
@@ -120,6 +122,7 @@ export function useMobileSessionScreenState(scope: MobileSessionFoundationModel)
     appliedSessionTabsRevisionRef,
     closedTabTombstonesRef,
     closingTerminalTabsRef,
+    terminalRowHandlesRef,
     terminalsLoaded,
     setTerminalsLoaded,
     terminalTextScale,
@@ -166,8 +169,6 @@ export function useMobileSessionScreenState(scope: MobileSessionFoundationModel)
     setShowCreateTabDrawer,
     showQuickCommands,
     setShowQuickCommands,
-    showCreateBrowserModal,
-    setShowCreateBrowserModal,
     showHeaderMoreActions,
     setShowHeaderMoreActions,
     showTerminalLayout,
@@ -208,8 +209,8 @@ export function useMobileSessionScreenState(scope: MobileSessionFoundationModel)
     setDictationMode,
     dictationEnabled,
     setDictationEnabled,
-    toastMessage,
-    setToastMessage,
+    toast,
+    setToast,
     toastOpacityRef,
     toastHideTimerRef,
     toastSeqRef

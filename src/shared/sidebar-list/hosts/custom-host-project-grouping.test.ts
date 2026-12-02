@@ -61,6 +61,38 @@ describe('custom host-first Project view', () => {
     ])
   })
 
+  it('keeps the existing host order and collapsed host state', () => {
+    const rows = addHostSectionRows({
+      rows: [header],
+      hostOptions: [...hostOptions].reverse(),
+      workspaceHostScope: 'all',
+      visibleWorkspaceHostIds: null,
+      defaultHostId: 'local',
+      localHostLabel: 'Local',
+      collapsedHostKeys: new Set(['host:runtime:remote']),
+      preferProjectGrouping: !shouldGroupSidebarByHost('repo', 'all', null)
+    })
+    expect(rows.map((row) => [row.type, 'hostId' in row ? row.hostId : null])).toEqual([
+      ['host-header', 'runtime:remote'],
+      ['host-header', 'local'],
+      ['header', 'local']
+    ])
+  })
+
+  it('keeps single-host filtering and localizes the project header', () => {
+    const rows = addHostSectionRows({
+      rows: [header],
+      hostOptions,
+      workspaceHostScope: 'runtime:remote',
+      visibleWorkspaceHostIds: ['runtime:remote'],
+      defaultHostId: 'local',
+      localHostLabel: 'Local',
+      preferProjectGrouping: false
+    })
+    expect(rows).toHaveLength(1)
+    expect(rows[0]).toMatchObject({ type: 'header', hostId: 'runtime:remote', repo: remote })
+  })
+
   it('retains the existing flat view outside Project mode', () => {
     const rows = addHostSectionRows({
       rows: [header],

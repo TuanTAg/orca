@@ -4,23 +4,35 @@ on:
     branches:
       - custom/host-project-grouping
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      source_ref:
+        type: string
+        required: true
 permissions:
   contents: read
 concurrency:
   group: custom-host-project-windows
-  cancel-in-progress: true
+  cancel-in-progress: false
 jobs:
   windows:
+    if: github.repository == 'TuanTAg/orca'
     runs-on: windows-2025
     timeout-minutes: 90
+    permissions:
+      contents: read
     env:
       ORCA_BACKGROUND_LAUNCH: '1'
       NODE_OPTIONS: --max-old-space-size=4096
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-      ORCA_BUILD_COMMIT: ${{ github.sha }}
+    outputs:
+      version: ${{ steps.identity.outputs.version }}
+      source: ${{ steps.identity.outputs.source }}
+      upstream: ${{ steps.identity.outputs.upstream }}
     steps:
       - uses: actions/checkout@v6
         with:
+          ref: ${{ inputs.source_ref || github.sha }}
           persist-credentials: false
       - uses: pnpm/setup@v2
         with:
@@ -32,6 +44,21 @@ jobs:
           cache-dependency-path: |
             pnpm-lock.yaml
             mobile/pnpm-lock.yaml
+      - name: Set build identity
+        id: identity
+        shell: pwsh
+        run: |
+          $base = node -p "require('./package.json').version"
+          if ($base -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected upstream stable version' }
+          $version = "$base-hostgroup.$env:GITHUB_RUN_ID.$env:GITHUB_RUN_ATTEMPT"
+          $sha = (git rev-parse HEAD).Trim()
+          $upstream = (Get-Content '.orca-custom/upstream-base' -Raw).Trim()
+          if ($upstream -notmatch '^[a-f0-9]{40}$') { throw 'Invalid upstream base marker' }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "source=$sha" >> $env:GITHUB_OUTPUT
+          "upstream=$upstream" >> $env:GITHUB_OUTPUT
+          "ORCA_BUILD_COMMIT=$sha" >> $env:GITHUB_ENV
+          "ORCA_LOCAL_BUILD_VERSION=$version" >> $env:GITHUB_ENV
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
       - uses: ./.github/actions/install-mobile-dependencies
@@ -44,14 +71,16 @@ jobs:
       - name: Package unsigned Windows x64 installer
         shell: pwsh
         run: |
-          $base = node -p "require('./package.json').version"
-          $env:ORCA_LOCAL_BUILD_VERSION = "$base-hostgroup.$env:GITHUB_RUN_NUMBER"
           pnpm run ensure:electron-runtime
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pnpm exec electron-builder --config config/electron-builder.config.cjs --win --x64 --publish never
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (!(Test-Path 'dist/orca-windows-setup.exe')) { throw 'Missing installer' }
-          Get-FileHash 'dist/orca-windows-setup.exe' -Algorithm SHA256 | Format-List | Out-File 'dist/SHA256.txt'
+          $installer = 'dist/orca-windows-setup.exe'
+          if (!(Test-Path $installer) -or (Get-Item $installer).Length -eq 0) { throw 'Missing installer' }
+          $packed = Get-Content 'dist/win-unpacked/resources/app.asar.unpacked/out/package.json' -Raw | ConvertFrom-Json
+          if ($packed.version -ne $env:ORCA_LOCAL_BUILD_VERSION) { throw 'Wrong packaged version' }
+          $hash = (Get-FileHash $installer -Algorithm SHA256).Hash.ToLower()
+          "$hash  orca-windows-setup.exe" | Out-File 'dist/SHA256.txt' -Encoding ascii
       - uses: actions/upload-artifact@v7
         with:
           name: orca-hostgroup-windows-x64
@@ -60,3 +89,27 @@ jobs:
             dist/SHA256.txt
           if-no-files-found: error
           retention-days: 30
+  publish:
+    needs: windows
+    if: github.repository == 'TuanTAg/orca'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: orca-hostgroup-windows-x64
+          path: installer
+      - name: Verify checksum and publish custom prerelease
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.windows.outputs.version }}
+          SOURCE: ${{ needs.windows.outputs.source }}
+          UPSTREAM: ${{ needs.windows.outputs.upstream }}
+        run: |
+          set -euo pipefail
+          cd installer
+          sha256sum -c SHA256.txt
+          test -s orca-windows-setup.exe
+          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$SOURCE" --prerelease --title "Orca Custom v$VERSION" --notes "Unsigned Windows x64 installer. Host -> Project grouping. Upstream commit: $UPSTREAM. Custom source: $SOURCE. Install manually; upstream automatic updates are disabled." orca-windows-setup.exe SHA256.txt

@@ -1,9 +1,13 @@
 // What `orca mcp connect` bridges an agent to, decided on the host for the session that started it.
 // Only this host's own agents ask (the bridge always runs beside them), and never a Look around or a
 // bot that hasn't opted in to the host list: those sessions get no host servers at launch either.
-import type { McpServerConnection } from '../../shared/mcp-servers/mcp-servers'
-import { mcpServerWorkspaceKeyOf } from '../../shared/mcp-servers/mcp-servers'
+import {
+  mcpServerWorkspaceKeyOf,
+  normalizeMcpAgentId,
+  type McpServerConnection
+} from '../../shared/mcp-servers/mcp-servers'
 import type { BotController } from '../bots/bot-controller'
+import { botHomeFolder } from '../bots/bot-home'
 import type { BotLookAroundStore } from '../bots/bot-look-around-store'
 import { botOfCaller, botOfToken } from '../bots/bot-of-caller'
 import { botOfHomeWorkspace } from '../../shared/bots/bot-homes'
@@ -13,11 +17,12 @@ import {
   relayToolUrl,
   type BotToolRelay
 } from '../bots/tool-relay/bot-tool-relay'
-import { homedir } from 'node:os'
 import { isAbsolute } from 'node:path'
-import { readAgentMcpServers } from './agent-configs/agent-mcp-config-read'
+import { readAgentProjectMcpServerNames } from './agent-configs/agent-mcp-config-read'
 import { MCP_CONFIG_AGENTS } from './agent-configs/agent-mcp-config-locations'
+import { relayProcessUrl } from '../bots/tool-relay/bot-tool-relay-grants'
 import { mcpServerForLaunch } from './mcp-host-list-launch'
+import { sharedMcpProcessServer } from './mcp-shared-process-servers'
 import { mcpHostListFolder } from './mcp-host-list-folder'
 import { McpServersError } from './mcp-servers-error'
 
@@ -40,11 +45,11 @@ type CallerRuntime = {
 const notForCaller = (message: string): McpServersError =>
   new McpServersError('mcp_server_not_for_caller', message)
 
-/** Where the caller's session may take servers from: one workspace, or any (a bot that opted in). */
-function callerWorkspace(
+/** Where the caller's session may take servers from, and who owns its relay token. */
+function callerTarget(
   runtime: CallerRuntime,
   caller: McpConnectCaller
-): { key: string | null } | 'any' {
+): { workspace: { key: string | null }; relayOwner: string; botFolder: string | undefined } {
   if (caller.pairedDeviceId !== undefined) {
     throw notForCaller('Only agents on this host connect to its MCP servers.')
   }
@@ -73,34 +78,39 @@ function callerWorkspace(
     if (!bot.hostMcpServers) {
       throw notForCaller(`${bot.name} doesn’t use this host’s MCP servers.`)
     }
-    // A bot's home isn't one of the user's workspaces: it takes every server on for its agent.
-    return 'any'
+    // A bot's home isn't one of the user's workspaces: it follows `workspaces.later` and owns its relay grant.
+    return { workspace: { key: null }, relayOwner: bot.id, botFolder: botHomeFolder(bot) }
   }
-  return { key: caller.workspaceId === null ? null : mcpServerWorkspaceKeyOf(caller.workspaceId) }
+  return {
+    workspace: {
+      key: caller.workspaceId === null ? null : mcpServerWorkspaceKeyOf(caller.workspaceId)
+    },
+    relayOwner: MCP_HOST_LIST_RELAY_OWNER,
+    botFolder: undefined
+  }
 }
 
-/** The server names the agent's own project files in `cwd` define (`.cursor/mcp.json` and the like). */
+/** Every server name the agent's own project files in `cwd` define (`.cursor/mcp.json`, `.mcp.json`, etc.). */
 async function projectNamesIn(agent: string, cwd: string): Promise<Set<string>> {
-  const configAgent = MCP_CONFIG_AGENTS.find((known) => known === agent)
+  const normalized = normalizeMcpAgentId(agent)
+  const configAgent = MCP_CONFIG_AGENTS.find((known) => known === normalized)
   if (!configAgent || !isAbsolute(cwd)) {
     return new Set()
   }
-  const servers = await readAgentMcpServers(
-    configAgent,
-    { homeDir: homedir(), env: process.env, platform: process.platform },
-    { projectPath: cwd }
-  )
-  return new Set(
-    servers.filter(({ source }) => source.scope === 'project').map(({ configName }) => configName)
-  )
+  return readAgentProjectMcpServerNames(configAgent, cwd)
 }
 
 export async function mcpServerConnection(
   runtime: CallerRuntime,
   caller: McpConnectCaller,
-  deps: { relay?: Pick<BotToolRelay, 'grant'>; folder?: string } = {}
+  deps: {
+    relay?: Pick<BotToolRelay, 'grant'> & Partial<Pick<BotToolRelay, 'hostRevocationGeneration'>>
+    folder?: string
+  } = {}
 ): Promise<McpServerConnection> {
-  const workspace = callerWorkspace(runtime, caller)
+  const { workspace, relayOwner } = callerTarget(runtime, caller)
+  const relay = deps.relay ?? botToolRelay
+  const hostGen = relay.hostRevocationGeneration?.(relayOwner)
   const folder = deps.folder ?? mcpHostListFolder()
   const server = await mcpServerForLaunch(caller.id, caller.agent, workspace, folder)
   if (
@@ -109,8 +119,34 @@ export async function mcpServerConnection(
   ) {
     return { on: false }
   }
+  const viaRelay = async (address: (origin: string) => string) => {
+    // Re-check owner, opt-in, and revocation generation right before granting so a delete or disable wins.
+    const latest = callerTarget(runtime, caller)
+    if (
+      latest.relayOwner !== relayOwner ||
+      (hostGen !== undefined && relay.hostRevocationGeneration?.(latest.relayOwner) !== hostGen)
+    ) {
+      throw notForCaller('This bot no longer uses this host’s MCP servers.')
+    }
+    const { origin, token } = await relay.grant(
+      latest.relayOwner,
+      {
+        ...(latest.botFolder ? { bot: latest.botFolder } : {}),
+        host: folder
+      },
+      hostGen === undefined ? {} : { hostRevocationGeneration: hostGen }
+    )
+    return {
+      on: true as const,
+      url: address(origin),
+      headers: { authorization: `Bearer ${token}` }
+    }
+  }
   if (!('url' in server)) {
-    return { on: true, command: server.command, args: server.args, env: server.env ?? {} }
+    // A command Orca runs once for every agent is reached through the relay, as chats reach it.
+    return (await sharedMcpProcessServer(caller.id, folder))?.name === server.name
+      ? viaRelay((origin) => relayProcessUrl(origin, caller.id))
+      : { on: true, command: server.command, args: server.args, env: server.env ?? {} }
   }
   if (!server.credential) {
     // Header values live in the credential store; one still in the file was never moved, so it
@@ -119,12 +155,6 @@ export async function mcpServerConnection(
       ? { on: false }
       : { on: true, url: server.url, headers: {} }
   }
-  const { origin, token } = await (deps.relay ?? botToolRelay).grant(MCP_HOST_LIST_RELAY_OWNER, {
-    host: folder
-  })
-  return {
-    on: true,
-    url: relayToolUrl(origin, 'host', server.credential),
-    headers: { authorization: `Bearer ${token}` }
-  }
+  const { credential } = server
+  return viaRelay((origin) => relayToolUrl(origin, 'host', credential))
 }
