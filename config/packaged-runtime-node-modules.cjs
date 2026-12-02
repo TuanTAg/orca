@@ -616,7 +616,14 @@ function prunePackagedRuntimeTypeAndSourceMapArtifacts(resourcesDir) {
   if (!existsSync(nodeModulesDir)) {
     return
   }
-  pruneMatchingFiles(nodeModulesDir, isPrunableTypeOrSourceMapArtifact)
+  // The MCP SDK dependency closure includes side-channel-list. Preserve its
+  // referenced declaration rather than weakening the post-prune import verifier.
+  const referencedListDeclaration = join(nodeModulesDir, 'side-channel-list', 'list.d.ts')
+  pruneMatchingFiles(
+    nodeModulesDir,
+    (filename, entryPath) =>
+      entryPath !== referencedListDeclaration && isPrunableTypeOrSourceMapArtifact(filename)
+  )
 }
 
 function prunePackagedZodSources(resourcesDir) {
@@ -860,7 +867,7 @@ function pruneMatchingFiles(directory, shouldPrune) {
     const entryPath = join(directory, entry.name)
     if (entry.isDirectory()) {
       pruneMatchingFiles(entryPath, shouldPrune)
-    } else if (entry.isFile() && shouldPrune(entry.name)) {
+    } else if (entry.isFile() && shouldPrune(entry.name, entryPath)) {
       rmSync(entryPath, { force: true })
     }
   }
