@@ -1,0 +1,158 @@
+name: Orca Custom Stable Sync
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      rebuild_current:
+        description: Rebuild even when the current upstream version already has a published custom installer
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: orca-custom-stable-sync
+  cancel-in-progress: false
+jobs:
+  prepare:
+    if: github.repository == 'TuanTAg/orca'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    outputs:
+      build: ${{ steps.plan.outputs.build }}
+      source: ${{ steps.plan.outputs.source }}
+      candidate_branch: ${{ steps.plan.outputs.candidate_branch }}
+      upstream: ${{ steps.plan.outputs.upstream }}
+      previous_custom: ${{ steps.plan.outputs.previous_custom }}
+      previous_upstream: ${{ steps.plan.outputs.previous_upstream }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: custom/host-project-grouping
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Check latest stable and reapply custom changes
+        id: plan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REBUILD_CURRENT: ${{ inputs.rebuild_current }}
+        run: |
+          set -euo pipefail
+          old=$(git rev-parse HEAD)
+          base=$(tr -d '\r\n' < .orca-custom/upstream-base)
+          [[ "$base" =~ ^[0-9a-f]{40}$ ]]
+          tracked=$(git ls-remote origin refs/heads/upstream/stable | cut -f1)
+          if [[ "$tracked" != "$base" ]]; then
+            echo "::error::The tracked upstream commit does not match the custom base. Reconcile branches before upgrading."
+            exit 1
+          fi
+          tag=$(gh api repos/stablyai/orca/releases/latest --jq '.tag_name')
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          git fetch --no-tags --depth=1 https://github.com/stablyai/orca.git "refs/tags/$tag"
+          latest=$(git rev-parse 'FETCH_HEAD^{commit}')
+          version=$(git show "$latest:package.json" | jq -r .version)
+          old_version=$(jq -r .version package.json)
+          [[ "$tag" == "v$version" ]]
+          echo "upstream=$latest" >> "$GITHUB_OUTPUT"
+          echo "previous_custom=$old" >> "$GITHUB_OUTPUT"
+          echo "previous_upstream=$tracked" >> "$GITHUB_OUTPUT"
+          if [[ "$latest" == "$base" ]]; then
+            # Retry a failed build on the next scheduled run, but skip already published commits.
+            published=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[] | select(.draft == false and .target_commitish == \"$old\" and any(.assets[]; .name == \"orca-windows-setup.exe\")) | .tag_name")
+            if [[ -n "$published" && "$REBUILD_CURRENT" != true ]]; then
+              echo "build=false" >> "$GITHUB_OUTPUT"
+              echo "Stable $tag already has a custom installer." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "source=$old" >> "$GITHUB_OUTPUT"
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$version" == "$old_version" || "$(printf '%s\n%s\n' "$version" "$old_version" | sort -V | tail -1)" != "$version" ]]; then
+            echo "::error::Refusing a retagged or older upstream release."
+            exit 1
+          fi
+          git fetch --no-tags --depth=1 https://github.com/stablyai/orca.git "$base"
+          patch="$RUNNER_TEMP/hostgroup-custom.patch"
+          git diff --binary "$base" "$old" > "$patch"
+          test -s "$patch"
+          git checkout --detach "$latest"
+          # Never resolve conflicts automatically; the current custom branch stays untouched.
+          if ! git apply --3way --index "$patch"; then
+            echo "::error::Custom changes conflict with $tag. Manual review required; no candidate or installer published."
+            exit 1
+          fi
+          printf '%s\n' "$latest" > .orca-custom/upstream-base
+          git add .orca-custom/upstream-base
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          candidate=$(git commit-tree "$(git write-tree)" -p "$old" -p "$latest" -m "Upgrade Orca Custom to $tag [skip ci]")
+          branch="automation/hostgroup-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          echo "source=$candidate" >> "$GITHUB_OUTPUT"
+          echo "candidate_branch=$branch" >> "$GITHUB_OUTPUT"
+          echo "build=true" >> "$GITHUB_OUTPUT"
+          echo "Prepared $tag candidate $candidate; promotion requires a successful build." >> "$GITHUB_STEP_SUMMARY"
+      - name: Push candidate for isolated CI build
+        if: steps.plan.outputs.candidate_branch != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.ORCA_SYNC_TOKEN || github.token }}
+          SOURCE: ${{ steps.plan.outputs.source }}
+          CANDIDATE_BRANCH: ${{ steps.plan.outputs.candidate_branch }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$CANDIDATE_BRANCH" =~ ^automation/hostgroup-[0-9]+-[0-9]+$ ]]
+          gh auth setup-git
+          git push origin "$SOURCE:refs/heads/$CANDIDATE_BRANCH"
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/custom-host-project-windows.yml
+    with:
+      source_ref: ${{ needs.prepare.outputs.source }}
+  promote:
+    needs: [prepare, build]
+    if: needs.prepare.outputs.candidate_branch != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.prepare.outputs.source }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Promote tested source without force-pushing
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.ORCA_SYNC_TOKEN || github.token }}
+          SOURCE: ${{ needs.prepare.outputs.source }}
+          UPSTREAM: ${{ needs.prepare.outputs.upstream }}
+          PREVIOUS_CUSTOM: ${{ needs.prepare.outputs.previous_custom }}
+          PREVIOUS_UPSTREAM: ${{ needs.prepare.outputs.previous_upstream }}
+          CANDIDATE_BRANCH: ${{ needs.prepare.outputs.candidate_branch }}
+        run: |
+          set -euo pipefail
+          for sha in "$SOURCE" "$UPSTREAM" "$PREVIOUS_CUSTOM" "$PREVIOUS_UPSTREAM"; do
+            [[ "$sha" =~ ^[a-f0-9]{40}$ ]]
+          done
+          [[ "$CANDIDATE_BRANCH" =~ ^automation/hostgroup-[0-9]+-[0-9]+$ ]]
+          [[ "$(git rev-parse HEAD)" == "$SOURCE" ]]
+          [[ "$(tr -d '\r\n' < .orca-custom/upstream-base)" == "$UPSTREAM" ]]
+          custom_now=$(git ls-remote origin refs/heads/custom/host-project-grouping | cut -f1)
+          upstream_now=$(git ls-remote origin refs/heads/upstream/stable | cut -f1)
+          if [[ "$custom_now" != "$PREVIOUS_CUSTOM" || "$upstream_now" != "$PREVIOUS_UPSTREAM" ]]; then
+            echo "::error::Branches changed during CI. Refusing to overwrite newer work."
+            exit 1
+          fi
+          gh auth setup-git
+          git push --atomic origin "$SOURCE:refs/heads/custom/host-project-grouping" "$UPSTREAM:refs/heads/upstream/stable"
+          git push origin --delete "$CANDIDATE_BRANCH" || echo "::warning::Unable to delete candidate branch."
+          echo "Promoted tested custom source $SOURCE and upstream $UPSTREAM." >> "$GITHUB_STEP_SUMMARY"
