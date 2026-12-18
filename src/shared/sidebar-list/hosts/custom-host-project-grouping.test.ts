@@ -79,6 +79,35 @@ describe('custom host-first Project view', () => {
     ])
   })
 
+  it('preserves project sorting within each ordered host section', () => {
+    const localSecond = { ...local, id: 'second-repo', path: '/local/second', displayName: 'Second' }
+    const remoteSecond = { ...remote, id: 'second-repo', path: '/remote/second', displayName: 'Second' }
+    const secondHeader: GroupHeaderRow = {
+      ...header,
+      key: 'repo:second-repo',
+      repo: localSecond,
+      hostRepos: new Map([['local', localSecond], ['runtime:remote', remoteSecond]]),
+      hostWorktreeIds: new Map([['local', ['local-second']], ['runtime:remote', ['remote-second']]])
+    }
+    const rows = addHostSectionRows({
+      rows: [secondHeader, header],
+      hostOptions: [...hostOptions].reverse(),
+      workspaceHostScope: 'all',
+      visibleWorkspaceHostIds: null,
+      defaultHostId: 'local',
+      localHostLabel: 'Local',
+      preferProjectGrouping: !shouldGroupSidebarByHost('repo', 'all', null)
+    })
+    expect(rows.map((row) => [row.type, row.key])).toEqual([
+      ['host-header', 'host:runtime:remote'],
+      ['header', 'repo:second-repo'],
+      ['header', 'repo:same-repo'],
+      ['host-header', 'host:local'],
+      ['header', 'repo:second-repo'],
+      ['header', 'repo:same-repo']
+    ])
+  })
+
   it('keeps single-host filtering and localizes the project header', () => {
     const rows = addHostSectionRows({
       rows: [header],
